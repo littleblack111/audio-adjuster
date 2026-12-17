@@ -1,9 +1,6 @@
 use std::{
     cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -136,6 +133,11 @@ fn _set_volume(player: &Player, volume: u8, transition: &Duration) -> Result<(),
     Ok(())
 }
 
+struct VolumeState {
+    lowered: bool,
+    original: Option<u8>,
+}
+
 fn is_playing(player: &Player) -> bool {
     player.get_playback_status().map(|s| s == PlaybackStatus::Playing).unwrap_or(false)
 }
@@ -147,23 +149,9 @@ fn daemon(
     lower: u8,
     transition: &Duration,
     loop_delay: &Duration,
-    interrupted: &AtomicBool,
+    state: &Mutex<VolumeState>,
 ) -> ! {
-    let mut had_browser = false;
-    let mut original_volume = None;
-
     loop {
-        if interrupted.load(Ordering::Relaxed) {
-            if let Some(volume) = original_volume {
-                if let Ok(Some(player)) = find_player(player_name) {
-                    set_volume(
-                        &player, volume, transition,
-                    );
-                }
-            }
-            std::process::exit(0);
-        }
-
         let player = match find_player(player_name) {
             Ok(Some(player)) => Some(player),
             Ok(None) => None,
@@ -174,10 +162,6 @@ fn daemon(
         };
 
         if let Some(player) = player {
-            if original_volume.is_none() {
-                original_volume = player.get_volume().ok().map(normalize_volume);
-            }
-
             let browser_playing = match find_player(browser) {
                 Ok(Some(browser)) => is_playing(&browser),
                 Ok(None) => false,
@@ -187,17 +171,22 @@ fn daemon(
                 }
             };
 
-            if !had_browser && browser_playing {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.lowered && browser_playing {
+                if state.original.is_none() {
+                    state.original = player.get_volume().ok().map(normalize_volume);
+                }
                 if set_volume(
                     &player, lower, transition,
                 ) {
-                    had_browser = true;
+                    state.lowered = true;
                 }
-            } else if had_browser && !browser_playing {
+            } else if state.lowered && !browser_playing {
                 if set_volume(
                     &player, normal, transition,
                 ) {
-                    had_browser = false;
+                    state.lowered = false;
+                    state.original = None;
                 }
             }
         }
@@ -251,14 +240,29 @@ fn main() {
         return;
     }
 
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let handler_interrupted = Arc::clone(&interrupted);
+    let state = Arc::new(
+        Mutex::new(
+            VolumeState {
+                lowered: false,
+                original: None,
+            },
+        ),
+    );
+    let handler_state = Arc::clone(&state);
+    let handler_player = args.player.clone();
     if let Err(e) = ctrlc::set_handler(
         move || {
-            handler_interrupted.store(
-                true,
-                Ordering::Relaxed,
-            );
+            let state = handler_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(volume) = state.original {
+                if let Ok(Some(player)) = find_player(&handler_player) {
+                    set_volume(
+                        &player,
+                        volume,
+                        &transition_delay,
+                    );
+                }
+            }
+            std::process::exit(0);
         },
     ) {
         eprintln!("Failed to register signal handler: {e}");
@@ -271,6 +275,6 @@ fn main() {
         args.lower_volume,
         &transition_delay,
         &Duration::from_millis(args.loop_delay),
-        &interrupted,
+        &state,
     )
 }
