@@ -81,8 +81,19 @@ fn find_player(name: &str) -> Result<Option<Player>, DBusError> {
                     *finder = Some(PlayerFinder::new()?);
                 }
 
-                match finder.as_ref().unwrap().find_by_name(name) {
-                    Ok(player) => return Ok(Some(player)),
+                match finder.as_ref().unwrap().find_all() {
+                    Ok(players) => {
+                        return Ok(
+                            players.into_iter().find(
+                                |player| {
+                                    player.identity().eq_ignore_ascii_case(name)
+                                        || player
+                                            .bus_name_player_name_part()
+                                            .eq_ignore_ascii_case(name)
+                                },
+                            ),
+                        );
+                    }
                     Err(FindingError::NoPlayerFound) => return Ok(None),
                     Err(FindingError::DBusError(e)) => {
                         *finder = None;
