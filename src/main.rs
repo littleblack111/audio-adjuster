@@ -1,12 +1,15 @@
 use std::{
-    sync::{Arc, LazyLock},
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
 
 use clap::Parser;
-use mpris::{DBusError, PlaybackStatus, Player, PlayerFinder};
-use unwrap_retry::{RetryableOptionFn, RetryableResultFn};
+use mpris::{DBusError, FindingError, PlaybackStatus, Player, PlayerFinder};
 
 // Defaults
 const DEFAULT_PLAYER_IDENTITY: &str = "spotify";
@@ -20,7 +23,7 @@ const DEFAULT_VOLUME_TRANSITION: u64 = 300;
 const DEFAULT_LOOP_DELAY: u64 = 1000;
 
 thread_local! {
-    static PLAYERFINDER: LazyLock<PlayerFinder> = LazyLock::new(|| PlayerFinder::new().expect("Failed to create PlayerFinder"));
+    static PLAYERFINDER: RefCell<Option<PlayerFinder>> = const { RefCell::new(None) };
 }
 
 #[derive(Parser)]
@@ -70,16 +73,32 @@ struct Args {
     browser: String,
 }
 
-fn find_player(name: &str) -> Option<Player> {
-    PLAYERFINDER.with(|finder| finder.find_by_name(name).ok())
-}
+fn find_player(name: &str) -> Result<Option<Player>, DBusError> {
+    PLAYERFINDER.with(
+        |cell| {
+            let mut retried = false;
 
-fn get_player(name: &str, block: bool) -> Player {
-    let find_player = || find_player(name);
-    match block {
-        true => find_player.unwrap_blocking(),
-        false => find_player().unwrap(),
-    }
+            loop {
+                let mut finder = cell.borrow_mut();
+                if finder.is_none() {
+                    *finder = Some(PlayerFinder::new()?);
+                }
+
+                match finder.as_ref().unwrap().find_by_name(name) {
+                    Ok(player) => return Ok(Some(player)),
+                    Err(FindingError::NoPlayerFound) => return Ok(None),
+                    Err(FindingError::DBusError(e)) => {
+                        *finder = None;
+
+                        if retried {
+                            return Err(e);
+                        }
+                        retried = true;
+                    }
+                }
+            }
+        },
+    )
 }
 
 fn normalize_volume(volume: f64) -> u8 {
@@ -90,12 +109,11 @@ fn denormal_volume(volume: u8) -> f64 {
     volume as f64 / 100.0
 }
 
-fn _set_volume(player: &Player, volume: u8, transition: &Duration) -> Vec<Result<(), DBusError>> {
-    let mut res = Vec::new();
-    let current_volume = normalize_volume((|| player.get_volume()).unwrap_blocking());
+fn _set_volume(player: &Player, volume: u8, transition: &Duration) -> Result<(), DBusError> {
+    let current_volume = normalize_volume(player.get_volume()?);
 
     if volume == current_volume {
-        return res;
+        return Ok(());
     }
 
     let mut intervel = *transition / current_volume.abs_diff(volume).into();
@@ -108,13 +126,14 @@ fn _set_volume(player: &Player, volume: u8, transition: &Duration) -> Vec<Result
 
     for v in range {
         let t = Instant::now();
-        res.push(player.set_volume(denormal_volume(v)));
+        player.set_volume(denormal_volume(v))?;
         intervel = intervel.saturating_sub(t.elapsed());
         if !intervel.is_zero() {
             sleep(intervel);
         }
     }
-    res
+
+    Ok(())
 }
 
 fn is_playing(player: &Player) -> bool {
@@ -122,51 +141,81 @@ fn is_playing(player: &Player) -> bool {
 }
 
 fn daemon(
+    player_name: &str,
     browser: &str,
-    player: Player,
     normal: u8,
     lower: u8,
     transition: &Duration,
     loop_delay: &Duration,
+    interrupted: &AtomicBool,
 ) -> ! {
     let mut had_browser = false;
+    let mut original_volume = None;
+
     loop {
-        match find_player(browser) {
-            Some(browser) => {
-                let browser_playing = is_playing(&browser);
-                if !had_browser && browser_playing {
+        if interrupted.load(Ordering::Relaxed) {
+            if let Some(volume) = original_volume {
+                if let Ok(Some(player)) = find_player(player_name) {
                     set_volume(
-                        &player, lower, transition,
+                        &player, volume, transition,
                     );
+                }
+            }
+            std::process::exit(0);
+        }
+
+        let player = match find_player(player_name) {
+            Ok(Some(player)) => Some(player),
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("Failed to find player '{player_name}': {e}");
+                None
+            }
+        };
+
+        if let Some(player) = player {
+            if original_volume.is_none() {
+                original_volume = player.get_volume().ok().map(normalize_volume);
+            }
+
+            let browser_playing = match find_player(browser) {
+                Ok(Some(browser)) => is_playing(&browser),
+                Ok(None) => false,
+                Err(e) => {
+                    eprintln!("Failed to find browser '{browser}': {e}");
+                    false
+                }
+            };
+
+            if !had_browser && browser_playing {
+                if set_volume(
+                    &player, lower, transition,
+                ) {
                     had_browser = true;
-                } else if had_browser && !browser_playing {
-                    set_volume(
-                        &player, normal, transition,
-                    );
+                }
+            } else if had_browser && !browser_playing {
+                if set_volume(
+                    &player, normal, transition,
+                ) {
                     had_browser = false;
                 }
             }
-            None =>
-                if had_browser {
-                    set_volume(
-                        &player, normal, transition,
-                    );
-                    had_browser = false;
-                },
         }
 
         sleep(*loop_delay);
     }
 }
 
-fn set_volume(player: &Player, volume: u8, transition: &Duration) {
-    _set_volume(
+fn set_volume(player: &Player, volume: u8, transition: &Duration) -> bool {
+    match _set_volume(
         player, volume, transition,
-    )
-    .into_iter()
-    .for_each(
-        |r| r.unwrap_or_else(|e| eprintln!("Failed to set volume: {e} for player {player:#?}")),
-    );
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("Failed to set volume: {e} for player {player:#?}");
+            false
+        }
+    }
 }
 
 fn main() {
@@ -174,53 +223,54 @@ fn main() {
 
     let transition_delay = Duration::from_millis(args.volume_transition_delay);
 
-    let daemon = move |player: Player| {
-        if let Ok(vol) = player.get_volume() {
-            let player = &player as *const _ as usize;
-            _ = ctrlc::set_handler(
-                move || {
-                    set_volume(
-                        unsafe { &*(player as *const Player) },
-                        normalize_volume(vol),
-                        &transition_delay,
-                    );
-                },
-            )
-            .map_err(|_| eprintln!("Failed to register dtor handlers"));
-        }
+    if !args.daemon && (args.lower || args.normal) {
+        let player = match find_player(&args.player) {
+            Ok(Some(player)) => player,
+            Ok(None) => {
+                eprintln!(
+                    "Player '{}' not found",
+                    args.player
+                );
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!(
+                    "Failed to find player '{}': {e}",
+                    args.player
+                );
+                std::process::exit(1);
+            }
+        };
 
-        daemon(
-            &args.browser,
-            player,
-            args.normal_volume,
-            args.lower_volume,
+        let volume = if args.lower { args.lower_volume } else { args.normal_volume };
+        set_volume(
+            &player,
+            volume,
             &transition_delay,
-            &Duration::from_millis(args.loop_delay),
-        )
-    };
+        );
+        return;
+    }
 
-    let player = get_player(
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let handler_interrupted = Arc::clone(&interrupted);
+    if let Err(e) = ctrlc::set_handler(
+        move || {
+            handler_interrupted.store(
+                true,
+                Ordering::Relaxed,
+            );
+        },
+    ) {
+        eprintln!("Failed to register signal handler: {e}");
+    }
+
+    daemon(
         &args.player,
-        args.daemon,
-    );
-
-    if args.lower {
-        set_volume(
-            &player,
-            args.lower_volume,
-            &transition_delay,
-        );
-        return;
-    }
-
-    if args.normal {
-        set_volume(
-            &player,
-            args.normal_volume,
-            &transition_delay,
-        );
-        return;
-    }
-
-    daemon(player)
+        &args.browser,
+        args.normal_volume,
+        args.lower_volume,
+        &transition_delay,
+        &Duration::from_millis(args.loop_delay),
+        &interrupted,
+    )
 }
