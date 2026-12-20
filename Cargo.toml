@@ -2,6 +2,9 @@
 name = "audio-adjuster"
 version = "0.1.0"
 edition = "2024"
+description = "Lowers an MPRIS player's volume while a browser is playing"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/littleblack111/audio-adjuster"
 
 [dependencies]
 anyhow = "1.0.105"
